@@ -30,9 +30,11 @@ for i in 1:length(d.imu)-1
 end
 
 T = d.frames[end].t
-errs = [norm(x.p - d(t).p) for (t, x) in trajectory(est)]
-@printf "frames: %d   time: %.2f s (incl. compilation)\n" length(d.frames) elapsed
-@printf "VIO  final position error: %.3f m   RMSE: %.3f m\n" errs[end] sqrt(sum(abs2, errs) / length(errs))
+ate = absolute_trajectory_error(trajectory(est), d; align=:none)
+rpe_t, rpe_r = relative_pose_error(trajectory(est), d; delta=1.0)
+@printf "frames: %d   time: %.2f s (%.2f ms/frame)\n" length(d.frames) elapsed 1000elapsed / length(d.frames)
+@printf "VIO  ATE RMSE: %.3f m   final error: %.3f m\n" ate.rmse ate.errors[end]
+@printf "VIO  RPE over 1 s: %.3f m, %.3f°\n" rpe_t.rmse rpe_r.rmse
 @printf "IMU-only final position error: %.3f m\n" norm(dr.p - d(T).p)
 println("health: ", est.health)
 gt = [d(t).p for (t, _) in trajectory(est)]

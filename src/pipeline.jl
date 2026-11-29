@@ -2,7 +2,7 @@
 
 """
     VIOEstimator(rig; noise=ImuNoise(), params=BackEndParams(), denoiser=ImuDenoiser(),
-                 initial_state=nothing)
+                 initial_state=nothing, init_window=0.5, trajectory_capacity=nothing)
 
 Synchronous visual-inertial estimator. Feed IMU samples with [`add_imu!`](@ref)
 and feature frames with [`add_frame!`](@ref), in time order (all IMU samples
@@ -11,7 +11,9 @@ up to a frame's timestamp before that frame).
 Without `initial_state`, the first keyframe is gravity-aligned from the mean
 accelerometer reading over the preceding `init_window` seconds (the vehicle
 must be at rest), with yaw = 0 and the gyro bias set to the mean angular rate.
-Pass `denoiser=nothing` to integrate raw samples.
+Pass `denoiser=nothing` to integrate raw samples. The estimate at every frame
+is recorded in [`trajectory`](@ref); give `trajectory_capacity` to keep only
+the newest that many (bounded memory on long flights).
 """
 mutable struct VIOEstimator{R<:AbstractCameraRig,S<:SlidingWindowSmoother{R},D}
     backend::S
@@ -27,6 +29,7 @@ mutable struct VIOEstimator{R<:AbstractCameraRig,S<:SlidingWindowSmoother{R},D}
     latest::NavState{Float64}
     latest_t::Float64
     trajectory::Vector{Tuple{Float64,NavState{Float64}}}
+    trajectory_capacity::Int
     limits::InvariantLimits
     health::InvariantReport
 end
@@ -34,12 +37,15 @@ end
 function VIOEstimator(rig::AbstractCameraRig; noise::ImuNoise=ImuNoise(),
                       params::BackEndParams=BackEndParams(), denoiser=ImuDenoiser(),
                       initial_state::Union{Nothing,NavState}=nothing, init_window::Real=0.5,
+                      trajectory_capacity::Union{Nothing,Integer}=nothing,
                       limits::InvariantLimits=InvariantLimits())
     sw = SlidingWindowSmoother(rig, noise; params)
     x0 = something(initial_state, NavState())
     return VIOEstimator(sw, denoiser, ImuSample{Float64}[], PreintegratedIMU(x0), nothing, -Inf, false,
                         initial_state, Float64(init_window), Dict{Tuple{Int,Int},SVector{2,Float64}}(), x0, -Inf,
-                        Tuple{Float64,NavState{Float64}}[], limits, InvariantReport(true, String[]))
+                        Tuple{Float64,NavState{Float64}}[],
+                        trajectory_capacity === nothing ? typemax(Int) : Int(trajectory_capacity),
+                        limits, InvariantReport(true, String[]))
 end
 
 """
@@ -88,17 +94,29 @@ function _initial_state(est::VIOEstimator, t::Float64)
     return NavState(R, zero(SVector{3,Float64}), zero(SVector{3,Float64}), bg, zero(SVector{3,Float64}))
 end
 
+"""
+Keyframe test: enough time has passed, too few features are still tracked
+since the last keyframe, or their mean parallax is large. Parallax is
+rotation-compensated with the preintegrated rotation, so pure rotation (which
+gives no depth information) does not trigger keyframes.
+"""
 function _is_keyframe(est::VIOEstimator, f::FeatureFrame)
-    P = est.backend.params
-    kf = est.backend.kfs[end]
+    sw = est.backend
+    P = sw.params
+    kf = sw.kfs[end]
     f.t - kf.t >= P.kf_max_dt && return true
+    ΔR = bias_corrected(est.pim, kf.state.bg, kf.state.ba)[1]    # R_kf_now (body)
+    Rcs = map(c -> rotation_prediction(c, ΔR), sw.cams)
     n = 0
     par = 0.0
     for o in f.obs
         q = get(est.last_kf_obs, (o.id, o.cam), nothing)
         q === nothing && continue
+        cam = sw.cams[o.cam]
+        ray = Rcs[o.cam] * unproject(cam, q)
+        ray[3] > 1e-6 || continue
         n += 1
-        par += norm(o.uv - q)
+        par += norm(o.uv - project(cam, ray))
     end
     n < P.kf_min_tracked && return true
     return par / n >= P.kf_parallax_px
@@ -140,6 +158,7 @@ function _publish!(est::VIOEstimator, t, x)
     est.latest = x
     est.latest_t = t
     push!(est.trajectory, (t, x))
+    length(est.trajectory) > est.trajectory_capacity && popfirst!(est.trajectory)
     est.health = check_invariants(x; limits=est.limits)
     return x
 end
@@ -183,6 +202,59 @@ current_state(est::VIOEstimator) = est.latest
 # Threaded pipeline
 
 """
+    GyroHistory(capacity)
+
+Thread-safe record of the gyro-integrated body orientation over time, fed by
+the IMU producer and queried by the front-end for rotation hints.
+"""
+mutable struct GyroHistory
+    lock::ReentrantLock
+    t::Vector{Float64}
+    R::Vector{SMatrix{3,3,Float64,9}}
+    last::Union{Nothing,ImuSample{Float64}}
+    capacity::Int
+end
+GyroHistory(capacity::Integer=4000) =
+    GyroHistory(ReentrantLock(), Float64[], SMatrix{3,3,Float64,9}[], nothing, Int(capacity))
+
+function record!(h::GyroHistory, s::ImuSample, bg::SVector{3,Float64})
+    lock(h.lock) do
+        if h.last === nothing || isempty(h.R)
+            push!(h.t, s.t)
+            push!(h.R, SMatrix{3,3,Float64,9}(I))
+        elseif s.t > h.last.t
+            push!(h.t, s.t)
+            push!(h.R, h.R[end] * so3_exp(((h.last.gyro + s.gyro) / 2 - bg) * (s.t - h.last.t)))
+        end
+        h.last = s
+        if length(h.t) > h.capacity   # drop the older half in one go
+            k = length(h.t) ÷ 2
+            deleteat!(h.t, 1:k)
+            deleteat!(h.R, 1:k)
+        end
+    end
+    return h
+end
+
+function _orientation_at(h::GyroHistory, t::Float64)
+    j = searchsortedfirst(h.t, t)
+    (j > length(h.t) || (j == 1 && h.t[1] > t)) && return nothing
+    h.t[j] == t && return h.R[j]
+    s = (t - h.t[j-1]) / (h.t[j] - h.t[j-1])
+    Ra = h.R[j-1]
+    return Ra * so3_exp(s * so3_log(Ra' * h.R[j]))
+end
+
+"Body rotation from `t0` to `t1`, or `nothing` when the history does not cover both."
+function rotation_between(h::GyroHistory, t0::Float64, t1::Float64)
+    lock(h.lock) do
+        R0 = _orientation_at(h, t0)
+        R1 = _orientation_at(h, t1)
+        (R0 === nothing || R1 === nothing) ? nothing : R0' * R1
+    end
+end
+
+"""
     VIOPipeline(rig; frontend_params, estimator_kwargs..., imu_capacity=4096,
                 frame_capacity=4, on_state=nothing)
 
@@ -192,11 +264,18 @@ buffer ([`push_imu!`](@ref)); images through a bounded channel
 ([`push_frame!`](@ref)); feature frames from front-end to back-end through a
 second bounded channel. `on_state(t, x, health)` is called by the back-end
 task for every frame.
+
+The IMU producer also integrates the gyro (with the back-end's latest bias)
+into a short orientation history; the front-end uses it as a rotation hint
+for KLT, so tracks survive fast rotations.
 """
 mutable struct VIOPipeline{R<:AbstractCameraRig,E<:VIOEstimator}
     frontend::FrontEnd{R}
     estimator::E
     imu::SPSCRing{ImuSample{Float64}}
+    gyro::GyroHistory
+    gyro_bias::Threads.Atomic{Int}     # index into `bias_slots` (published by the back-end)
+    bias_slots::Vector{SVector{3,Float64}}
     frames::Channel{Any}
     features::Channel{FeatureFrame}
     on_state::Any
@@ -209,13 +288,26 @@ function VIOPipeline(rig::AbstractCameraRig; frontend_params::FrontEndParams=Fro
                      imu_capacity::Integer=4096, frame_capacity::Integer=4, on_state=nothing,
                      kwargs...)
     return VIOPipeline(FrontEnd(rig; params=frontend_params), VIOEstimator(rig; kwargs...),
-                       SPSCRing{ImuSample{Float64}}(imu_capacity), Channel{Any}(frame_capacity),
+                       SPSCRing{ImuSample{Float64}}(imu_capacity), GyroHistory(),
+                       Threads.Atomic{Int}(1), [zero(SVector{3,Float64}), zero(SVector{3,Float64})],
+                       Channel{Any}(frame_capacity),
                        Channel{FeatureFrame}(frame_capacity), on_state, Task[], ReentrantLock(),
                        Threads.Atomic{Bool}(false))
 end
 
 "Push one IMU sample (non-blocking; returns `false` if the ring is full)."
-push_imu!(p::VIOPipeline, s::ImuSample) = trypush!(p.imu, s)
+function push_imu!(p::VIOPipeline, s::ImuSample)
+    record!(p.gyro, s, p.bias_slots[p.gyro_bias[]])
+    return trypush!(p.imu, s)
+end
+
+# The back-end publishes the gyro bias by writing the inactive slot, then
+# flipping the index, so the producer never reads a half-written vector.
+function _publish_bias!(p::VIOPipeline, bg::SVector{3,Float64})
+    slot = 3 - p.gyro_bias[]
+    p.bias_slots[slot] = bg
+    p.gyro_bias[] = slot
+end
 
 "Push one synchronised exposure (blocks while the frame queue is full)."
 push_frame!(p::VIOPipeline, t::Real, imgs::AbstractMatrix...) = put!(p.frames, (Float64(t), imgs))
@@ -238,8 +330,11 @@ function start!(p::VIOPipeline)
     isempty(p.tasks) || error("pipeline already started")
     fe = Threads.@spawn begin
         try
+            t_prev = NaN
             for (t, imgs) in p.frames
-                put!(p.features, process_frame!(p.frontend, t, imgs...))
+                hint = isnan(t_prev) ? nothing : rotation_between(p.gyro, t_prev, t)
+                put!(p.features, process_frame!(p.frontend, t, imgs...; rotation_hint=hint))
+                t_prev = t
             end
         finally
             close(p.features)
@@ -257,6 +352,7 @@ function start!(p::VIOPipeline)
             x = lock(p.lock) do
                 add_frame!(p.estimator, f)
             end
+            _publish_bias!(p, x.bg)
             p.on_state === nothing || p.on_state(f.t, x, p.estimator.health)
         end
     end

@@ -17,13 +17,28 @@ Images ─► FrontEnd{Rig} ─► process_frame! ─► FeatureFrame ┘   (LM 
 ```julia
 using JulianVIO
 
-cam = MonoCam(458.0, 457.0, 367.0, 248.0; T_bc = T_cam_to_imu)   # 4×4 camera→IMU transform
+cam = MonoCam(458.0, 457.0, 367.0, 248.0; T_bc = T_cam_to_imu,  # 4×4 camera→IMU transform
+              dist = (k1, k2, p1, p2))                          # radial-tangential, optional
 fe  = FrontEnd(cam)
 est = VIOEstimator(cam)            # gravity-aligns from the first 0.5 s of IMU (start at rest)
 
 for s in imu_samples_up_to(t)  add_imu!(est, ImuSample(s.t, s.gyro, s.accel)) end
-x = add_frame!(est, process_frame!(fe, t, img))   # NavState at time t
+hint = gyro_rotation(imu, t_prev, t)                            # optional: seeds KLT
+x = add_frame!(est, process_frame!(fe, t, img; rotation_hint = hint))   # NavState at time t
 propagate(est, t_now)                             # high-rate pose between frames
+```
+
+EuRoC data and evaluation:
+
+```julia
+cam  = read_euroc_camera_model("mav0/cam0/sensor.yaml")
+imu  = read_euroc_imu("mav0/imu0/data.csv")
+gt   = read_euroc_groundtruth("mav0/state_groundtruth_estimate0/data.csv")
+times, files = read_euroc_camera("mav0/cam0")   # load images with FileIO / ImageIO
+# … run the estimator …
+absolute_trajectory_error(trajectory(est), gt)  # ATE after yaw+translation alignment
+relative_pose_error(trajectory(est), gt; delta = 1.0)
+write_tum("estimate.txt", trajectory(est))       # for evo / rpg_trajectory_evaluation
 ```
 
 Real-time, threaded (front-end and back-end on separate tasks, IMU through a lock-free ring):
@@ -36,7 +51,8 @@ push_frame!(pipe, t, img)          # stereo: push_frame!(pipe, t, left, right)
 stop!(pipe)
 ```
 
-Start Julia with several threads (`julia -t 4`).
+Start Julia with several threads (`julia -t 4`). The pipeline integrates the gyro as samples
+arrive and gives the front-end a rotation hint for every frame automatically.
 
 A synthetic flight with ground truth, which needs no hardware:
 
@@ -53,14 +69,16 @@ MIT, see [LICENSE](LICENSE).
 | File | Contents |
 | --- | --- |
 | `src/lie.jl` | `so3_exp`/`so3_log`, right Jacobians, all ForwardDiff-safe at the identity |
-| `src/types.jl` | `MonoCam`, `StereoCam`, `ThermalRGBCam`, `NavState` (+ `retract`/`local_coords`), `ImuSample`, `ImuNoise` |
+| `src/types.jl`, `src/camera.jl` | `MonoCam` (pinhole + radial-tangential distortion), `StereoCam`, `ThermalRGBCam`, `NavState` (+ `retract`/`local_coords`), `ImuSample`, `ImuNoise`, projection and Newton undistortion |
 | `src/buffers.jl` | Lock-free SPSC ring buffer |
 | `src/denoise.jl` | Causal Hampel spike filter, Butterworth biquad, `ImuDenoiser` |
 | `src/preintegration.jl` | Forster et al. preintegration with covariance and bias Jacobians; zero-allocation `integrate` |
-| `src/frontend/` | Image pyramids, Shi-Tomasi, pyramidal KLT, forward-backward check, 8-point essential RANSAC, DLT triangulation, `process_frame!` per rig |
-| `src/backend/` | Sliding window, robust (Huber) reprojection and IMU factors, Levenberg-Marquardt with landmark Schur complement, marginalisation of the oldest keyframe into a Gaussian prior |
+| `src/frontend/` | Reused image pyramids, O(1)-per-pixel Shi-Tomasi, pyramidal KLT with gyro-predicted seeds, forward-backward check, adaptive 8-point essential RANSAC, DLT triangulation, `process_frame!` per rig |
+| `src/backend/` | Sliding window, robust (Huber) reprojection factors with analytic Jacobians, IMU factors, Levenberg-Marquardt with landmark Schur complement in reused workspaces, marginalisation of the oldest keyframe into a Gaussian prior, rotation-compensated keyframe selection |
 | `src/invariants.jl` | `check_invariants` / `assert_invariants`: `RᵀR = I`, `det R = 1`, Σ ≻ 0, bounded speed and biases |
-| `src/pipeline.jl` | `VIOEstimator` (synchronous) and `VIOPipeline` (threaded) |
+| `src/pipeline.jl` | `VIOEstimator` (synchronous, optional bounded trajectory) and `VIOPipeline` (threaded, gyro rotation hints) |
+| `src/evaluate.jl` | Trajectory alignment (yaw+translation or SE(3)), ATE and RPE |
+| `src/io.jl` | EuRoC/ASL readers (IMU, ground truth, camera list, `sensor.yaml`), TUM trajectory read/write |
 | `src/sim.jl` | `JulianVIO.Simulation`: analytic trajectories, IMU, landmark field, features, rendered images |
 
 ### Camera rigs (multiple dispatch)
@@ -85,20 +103,28 @@ detector can be fed in directly with `add_frame!` or `push_features!`.
 
 ## Accuracy and speed (synthetic, `test/` and `examples/`)
 
-Results on a 20 s figure-of-eight flight with a 200 Hz IMU, a 20 Hz monocular camera, 0.5 px
-feature noise and biased, noisy IMU:
+Results on a 20 s figure-of-eight flight with a 200 Hz IMU, a 20 Hz monocular camera (640×480),
+0.5 px feature noise and biased, noisy IMU (4 threads):
 
-- Position error stays within 0.05–0.27 m (IMU dead reckoning drifts more than 10 m in 10 s).
-- About 9 ms per frame and 32 ms per keyframe on the back-end (4 threads), so it is real-time at 20 Hz.
+| | Per frame | Allocated per frame |
+| --- | --- | --- |
+| Back-end (estimator) | 2.0–2.6 ms | 0.3 MB |
+| Front-end (KLT + detection) | 2.6–2.9 ms | 25 kB |
+| Time to first estimate (after `using`) | about 1.5 s including Julia startup | |
+
+The position RMSE is 0.11 m over the 20 s. IMU dead reckoning on the same data drifts more than
+10 m in 10 s.
 
 ## Design notes and limitations
 
 - **No LieGroups.jl/Manopt.jl dependency.** SO(3) is implemented directly on StaticArrays, and the
   solver is a custom Levenberg-Marquardt with a Schur complement. This keeps the inner loops
-  allocation-free. Jacobians come from ForwardDiff on tangent-space perturbations.
+  allocation-free. Reprojection Jacobians are analytic; the IMU factor Jacobian comes from
+  ForwardDiff on tangent-space perturbations. Both are checked against ForwardDiff in the tests.
 - **Runtime checks only.** Invariants are checked at runtime in Julia (every published state has
   `est.health`). VeriJul (a Verilator HDL testbench framework) does not fit this role.
-- **Pinhole only.** Cameras use the pinhole model, so undistort images first.
+- **Camera models.** Pinhole with radial-tangential distortion is supported; fisheye
+  (equidistant) lenses are not yet.
 - **Initialisation** needs either an `initial_state` or a static start (gravity alignment). There is
   no visual-inertial SfM initialiser for a moving monocular start yet.
 - **Marginalisation** follows the VINS-Mono approach: the oldest keyframe and the landmarks it

@@ -35,26 +35,35 @@ pinhole cameras through [`cameras`](@ref); the back-end only sees
 abstract type AbstractCameraRig end
 
 """
-    MonoCam(K, T_bc)
+    MonoCam(K, T_bc[, D])
 
-Pinhole camera with intrinsics `K` and camera-to-IMU extrinsics `T_bc`
-(maps camera-frame points into the IMU/body frame). Images are assumed to be
-undistorted.
+Pinhole camera with intrinsics `K`, camera-to-IMU extrinsics `T_bc` (maps
+camera-frame points into the IMU/body frame) and optional radial-tangential
+distortion `D = (k1, k2, p1, p2)` (OpenCV / Kalibr `radtan`). The front-end
+tracks on raw images and emits undistorted pixels, so the back-end only
+sees the pinhole model.
 """
 struct MonoCam{T} <: AbstractCameraRig
     K::SMatrix{3,3,T,9}          # Intrinsics
     T_bc::SMatrix{4,4,T,16}      # Camera-to-IMU extrinsics
+    D::SVector{4,T}              # Radial-tangential distortion (k1, k2, p1, p2)
 end
+MonoCam{T}(K::SMatrix{3,3,T,9}, T_bc::SMatrix{4,4,T,16}) where {T} = MonoCam{T}(K, T_bc, zero(SVector{4,T}))
+MonoCam(K::SMatrix{3,3,T,9}, T_bc::SMatrix{4,4,T,16}) where {T} = MonoCam{T}(K, T_bc)
 
 """
-    MonoCam(fx, fy, cx, cy; T_bc=I)
+    MonoCam(fx, fy, cx, cy; T_bc=I, dist=(0, 0, 0, 0))
 
-Convenience constructor from focal lengths and principal point.
+Convenience constructor from focal lengths, principal point and
+radial-tangential distortion coefficients.
 """
-function MonoCam(fx::Real, fy::Real, cx::Real, cy::Real; T_bc=SMatrix{4,4,Float64,16}(I))
+function MonoCam(fx::Real, fy::Real, cx::Real, cy::Real; T_bc=SMatrix{4,4,Float64,16}(I), dist=(0, 0, 0, 0))
     K = SMatrix{3,3,Float64,9}(fx, 0, 0, 0, fy, 0, cx, cy, 1)
-    return MonoCam{Float64}(K, SMatrix{4,4,Float64,16}(T_bc))
+    return MonoCam{Float64}(K, SMatrix{4,4,Float64,16}(T_bc), SVector{4,Float64}(dist))
 end
+
+"Whether the camera has non-zero distortion coefficients."
+has_distortion(c::MonoCam) = any(!iszero, c.D)
 
 """
     StereoCam(left, right, baseline)
@@ -76,7 +85,7 @@ left camera's +x axis with identical intrinsics.
 """
 function StereoCam(left::MonoCam{T}, baseline::Real) where {T}
     T_lr = make_pose(SMatrix{3,3,T,9}(I), SVector{3,T}(baseline, 0, 0))
-    right = MonoCam{T}(left.K, left.T_bc * T_lr)
+    right = MonoCam{T}(left.K, left.T_bc * T_lr, left.D)
     return StereoCam{T}(left, right, T(baseline))
 end
 

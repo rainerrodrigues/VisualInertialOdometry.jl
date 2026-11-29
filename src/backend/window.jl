@@ -36,12 +36,16 @@ Base.@kwdef struct BackEndParams
     prior_σ_ba::Float64 = 0.1
 end
 
-"A keyframe; `pim` holds the IMU motion from the previous keyframe."
+"""
+A keyframe; `pim` holds the IMU motion from the previous keyframe and `Ω` the
+information matrix of that IMU factor (cached: it is constant).
+"""
 mutable struct Keyframe
     id::Int
     t::Float64
     state::NavState{Float64}
     pim::Union{Nothing,PreintegratedIMU{Float64}}
+    Ω::SMatrix{15,15,Float64,225}
 end
 
 "An observation of a landmark in keyframe `kf` by camera `cam`."
@@ -71,6 +75,50 @@ mutable struct MargPrior
 end
 
 """
+Linearised landmark blocks, stored flat so they are reused between
+iterations: landmark `i` owns observation blocks `first[i]:first[i+1]-1`.
+"""
+struct LandmarkBlocks
+    Hll::Vector{SMatrix{3,3,Float64,9}}
+    gl::Vector{SVector{3,Float64}}
+    inv::Vector{SMatrix{3,3,Float64,9}}
+    first::Vector{Int}
+    kf::Vector{Int}                          # window index of each observation
+    W::Vector{SMatrix{6,3,Float64,18}}       # H_pose,landmark of each observation
+end
+LandmarkBlocks() = LandmarkBlocks(SMatrix{3,3,Float64,9}[], SVector{3,Float64}[], SMatrix{3,3,Float64,9}[],
+                                  Int[], Int[], SMatrix{6,3,Float64,18}[])
+
+function Base.empty!(b::LandmarkBlocks)
+    foreach(empty!, (b.Hll, b.gl, b.inv, b.first, b.kf, b.W))
+    push!(b.first, 1)
+    return b
+end
+
+"Reusable buffers of the smoother (sized on demand)."
+mutable struct SmootherWorkspace
+    H::Matrix{Float64}
+    g::Vector{Float64}
+    Hr::Matrix{Float64}
+    gr::Vector{Float64}
+    δx::Vector{Float64}
+    δp::Vector{Float64}
+    Hδ::Vector{Float64}
+    blocks::LandmarkBlocks
+end
+SmootherWorkspace() = SmootherWorkspace(zeros(0, 0), Float64[], zeros(0, 0), Float64[], Float64[],
+                                        Float64[], Float64[], LandmarkBlocks())
+
+function _ensure_size!(ws::SmootherWorkspace, D::Int)
+    if size(ws.H, 1) != D
+        ws.H = zeros(D, D)
+        ws.Hr = zeros(D, D)
+        resize!(ws.g, D); resize!(ws.gr, D); resize!(ws.δx, D)
+    end
+    return ws
+end
+
+"""
     SlidingWindowSmoother(rig, noise; params=BackEndParams())
 
 Fixed-lag smoother over the last `params.window_size` keyframes, minimising
@@ -86,7 +134,7 @@ mutable struct SlidingWindowSmoother{R<:AbstractCameraRig,C}
     kfs::Vector{Keyframe}
     landmarks::Dict{Int,Landmark}
     prior::Union{Nothing,MargPrior}
-    H_states::Matrix{Float64}     # reduced Hessian of the last solve (for covariance)
+    ws::SmootherWorkspace
     last_cost::Float64
     next_kf_id::Int
 end
@@ -95,13 +143,18 @@ function SlidingWindowSmoother(rig::AbstractCameraRig, noise::ImuNoise=ImuNoise(
                                params::BackEndParams=BackEndParams())
     cams = cameras(rig)
     return SlidingWindowSmoother(rig, cams, noise, params, Keyframe[], Dict{Int,Landmark}(),
-                                 nothing, zeros(0, 0), NaN, 1)
+                                 nothing, SmootherWorkspace(), NaN, 1)
 end
 
 "Number of keyframes currently in the window."
 window_length(sw::SlidingWindowSmoother) = length(sw.kfs)
 
-kf_index(sw::SlidingWindowSmoother, id::Int) = findfirst(k -> k.id == id, sw.kfs)
+"Window position of keyframe `id` (ids are consecutive, so this is O(1))."
+@inline function kf_index(sw::SlidingWindowSmoother, id::Int)
+    a = id - sw.kfs[1].id + 1
+    1 <= a <= length(sw.kfs) || throw(ArgumentError("keyframe $id is not in the window"))
+    return a
+end
 
 "Initial prior on the first keyframe from `params.prior_σ_*`."
 function initial_prior(x::NavState{Float64}, P::BackEndParams)
@@ -128,9 +181,11 @@ window and, when it is over-full, marginalise the oldest keyframe.
 """
 function add_keyframe!(sw::SlidingWindowSmoother, frame::FeatureFrame, guess::NavState{Float64},
                        pim::Union{Nothing,PreintegratedIMU{Float64}})
-    kf = Keyframe(sw.next_kf_id, frame.t, guess, isempty(sw.kfs) ? nothing : pim)
+    first = isempty(sw.kfs)
+    Ω = first ? zero(SMatrix{15,15,Float64,225}) : imu_information(pim, sw.noise)
+    kf = Keyframe(sw.next_kf_id, frame.t, guess, first ? nothing : pim, Ω)
     sw.next_kf_id += 1
-    if isempty(sw.kfs)
+    if first
         sw.prior = MargPrior([kf.id], initial_prior(guess, sw.params), zeros(STATE_DIM), [guess])
     end
     push!(sw.kfs, kf)
@@ -223,13 +278,17 @@ landmark_positions(sw::SlidingWindowSmoother) = [lm.P for lm in values(sw.landma
 """
     state_covariance(sw) -> Matrix (15×15)
 
-Marginal covariance of the newest keyframe state from the last solve's
-information matrix (landmarks eliminated).
+Marginal covariance of the newest keyframe state: the information matrix of
+the window at the current estimate, landmarks eliminated, inverted. Computed
+on demand (one extra linearisation), so it costs nothing when unused.
 """
 function state_covariance(sw::SlidingWindowSmoother)
-    n = size(sw.H_states, 1)
-    n == 0 && return fill(NaN, STATE_DIM, STATE_DIM)
-    Σ = psd_pinv(Symmetric(sw.H_states))
+    isempty(sw.kfs) && return fill(NaN, STATE_DIM, STATE_DIM)
+    lms = active_landmarks(sw)
+    H, g, B = build_system!(sw, [k.state for k in sw.kfs], lms, [lm.P for lm in lms])
+    schur_landmarks!(H, g, B, 0.0)
+    n = size(H, 1)
+    Σ = psd_pinv(Symmetric(H))
     r = n-STATE_DIM+1:n
     S = Σ[r, r]
     return (S + S') / 2

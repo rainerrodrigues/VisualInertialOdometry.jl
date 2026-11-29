@@ -67,15 +67,16 @@ end
 end
 
 """
-    ransac_essential(x1, x2; thresh, iters=200, rng) -> BitVector
+    ransac_essential(x1, x2; thresh, iters=200, confidence=0.99, rng) -> BitVector
 
 Inlier mask of correspondences `x1[k] ↔ x2[k]` (normalised image coordinates)
 under an essential-matrix model. `thresh` is the Sampson distance threshold in
-normalised units (pixel threshold / focal length). Returns all-true when there
-are fewer than 8 correspondences.
+normalised units (pixel threshold / focal length). The number of iterations
+adapts to the best inlier ratio found (at most `iters`) to reach
+`confidence`. Returns all-true when there are fewer than 8 correspondences.
 """
 function ransac_essential(x1::AbstractVector, x2::AbstractVector; thresh::Real,
-                          iters::Int=200, rng=Random.default_rng())
+                          iters::Int=200, confidence::Real=0.99, rng=Random.default_rng())
     n = length(x1)
     n < 8 && return trues(n)
     best = falses(n)
@@ -83,7 +84,10 @@ function ransac_essential(x1::AbstractVector, x2::AbstractVector; thresh::Real,
     mask = falses(n)
     thr² = thresh^2
     idx = MVector{8,Int}(undef)
-    for _ in 1:iters
+    budget = iters
+    it = 0
+    while it < budget
+        it += 1
         for k in 1:8   # 8 distinct samples
             while true
                 c = rand(rng, 1:n)
@@ -103,6 +107,10 @@ function ransac_essential(x1::AbstractVector, x2::AbstractVector; thresh::Real,
             nbest = cnt
             best .= mask
             nbest == n && break
+            # Iterations needed to draw one all-inlier sample with `confidence`.
+            pin = (nbest / n)^8
+            need = pin >= 1 ? 1 : ceil(Int, log(1 - confidence) / log1p(-pin))
+            budget = min(iters, need)
         end
     end
     # Pure rotation / tiny motion leaves E ill-defined; never reject everything.

@@ -15,6 +15,7 @@ module JulianVIO
 
 using StaticArrays, LinearAlgebra, Random
 import ForwardDiff
+using PrecompileTools: @setup_workload, @compile_workload
 
 include("lie.jl")
 include("types.jl")
@@ -29,20 +30,23 @@ include("backend/window.jl")
 include("backend/optimizer.jl")
 include("invariants.jl")
 include("pipeline.jl")
+include("evaluate.jl")
+include("io.jl")
 
 # Lie groups
 export skew, vee, so3_exp, so3_log, right_jacobian, right_jacobian_inv, orthonormalize, rpy
 # Types
 export AbstractCameraRig, MonoCam, StereoCam, ThermalRGBCam, cameras, NavState, retract,
        local_coords, pose_matrix, make_pose, ImuSample, ImuNoise, GRAVITY
-export world_to_camera, project, unproject, camera_pose
+export world_to_camera, project, unproject, camera_pose, distort, undistort_point, has_distortion
 # Ingestion
 export SPSCRing, trypush!, trypop!, StreamingHampel, Biquad3, ImuDenoiser, denoise!
 # Preintegration
 export PreintegratedIMU, integrate, bias_corrected, predict, imu_residual, imu_information
 # Front-end
-export ImagePyramid, shi_tomasi, klt_track, KLTParams, triangulate, ransac_essential,
-       FeatureObs, FeatureFrame, FrontEndParams, FrontEnd, process_frame!
+export ImagePyramid, build_pyramid!, shi_tomasi, CornerWorkspace, klt_track, KLTParams, KLTBuffer,
+       triangulate, ransac_essential, FeatureObs, FeatureFrame, FrontEndParams, FrontEnd,
+       process_frame!, gyro_rotation
 # Back-end
 export BackEndParams, SlidingWindowSmoother, add_keyframe!, optimize!, marginalize_oldest!,
        keyframe_states, landmark_positions, state_covariance, window_length
@@ -51,6 +55,10 @@ export InvariantLimits, InvariantReport, InvariantViolation, check_invariants, a
 # Estimator & pipeline
 export VIOEstimator, add_imu!, add_frame!, propagate, trajectory, current_state,
        VIOPipeline, push_imu!, push_frame!, push_features!, start!, stop!
+# Evaluation & datasets
+export TrajectoryErrors, align_trajectory, absolute_trajectory_error, relative_pose_error,
+       ground_truth_at, read_euroc_imu, read_euroc_groundtruth, read_euroc_camera,
+       read_euroc_camera_model, write_tum, read_tum, quat_to_rot, rot_to_quat
 # Extensions
 export clean_imu_log, visualize, render_scene
 
@@ -79,5 +87,6 @@ Requires `using SpatialRender`.
 function visualize end
 
 include("sim.jl")
+include("precompile.jl")
 
 end # module JulianVIO

@@ -9,7 +9,8 @@ handy for tuning.
 module Simulation
 
 using ..JulianVIO
-using ..JulianVIO: GRAVITY, vee, rotx, roty, rotz, make_pose, world_to_camera, project, cameras
+using ..JulianVIO: GRAVITY, vee, rotx, roty, rotz, make_pose, world_to_camera, project, cameras,
+                   distorted_pixel
 using StaticArrays, LinearAlgebra, Random, ForwardDiff
 
 export Trajectory, figure_eight, true_state, imu_truth, simulate_imu, cylinder_landmarks,
@@ -98,14 +99,15 @@ function cylinder_landmarks(n::Int; radius::Real=8.0, zmin::Real=-1.0, zmax::Rea
 end
 
 """
-    forward_camera(; f=400.0, width=640, height=480, offset=(0.05, 0, 0))
+    forward_camera(; f=400.0, width=640, height=480, offset=(0.05, 0, 0), dist=(0, 0, 0, 0))
 
 Pinhole camera looking along the body +x axis (camera z = body x,
 camera x = -body y, camera y = -body z).
 """
-function forward_camera(; f::Real=400.0, width::Int=640, height::Int=480, offset=(0.05, 0.0, 0.0))
+function forward_camera(; f::Real=400.0, width::Int=640, height::Int=480, offset=(0.05, 0.0, 0.0),
+                        dist=(0, 0, 0, 0))
     R_bc = SMatrix{3,3,Float64,9}(0, -1, 0, 0, 0, -1, 1, 0, 0)
-    return MonoCam(f, f, (width - 1) / 2, (height - 1) / 2; T_bc=make_pose(R_bc, SVector{3,Float64}(offset)))
+    return MonoCam(f, f, (width - 1) / 2, (height - 1) / 2; T_bc=make_pose(R_bc, SVector{3,Float64}(offset)), dist)
 end
 
 """
@@ -138,7 +140,8 @@ end
     render_image(cam, x, landmarks; width=640, height=480, blob=2.0, seed=0)
 
 Render the landmarks as Gaussian blobs of varying brightness on a dark
-background: a textured image for exercising the visual front-end.
+background: a textured image for exercising the visual front-end. The
+camera's lens distortion is applied, as a real sensor would.
 """
 function render_image(cam::MonoCam, x::NavState, landmarks; width::Int=640, height::Int=480,
                       blob::Real=2.0, seed::Integer=0)
@@ -147,7 +150,7 @@ function render_image(cam::MonoCam, x::NavState, landmarks; width::Int=640, heig
     for (id, P) in enumerate(landmarks)
         Pc = world_to_camera(cam, x.R, x.p, P)
         0.3 < Pc[3] < 30 || continue
-        uv = project(cam, Pc)
+        uv = distorted_pixel(cam, SVector(Pc[1] / Pc[3], Pc[2] / Pc[3]))
         amp = Float32(0.4 + 0.5 * ((id * 7919 + seed) % 97) / 97)
         s = blob * clamp(4 / Pc[3], 0.7, 2.0)
         u0, v0 = round(Int, uv[1]), round(Int, uv[2])

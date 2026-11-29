@@ -1,5 +1,6 @@
 using JulianVIO, JulianVIO.Simulation
 using StaticArrays, LinearAlgebra, Random, Test
+import Aqua
 import ForwardDiff
 
 "Feed a dataset (or a slice of it) through an estimator, IMU first."
@@ -318,6 +319,180 @@ end
     @test !r.ok && length(r.violations) >= 2
     @test_throws InvariantViolation assert_invariants(bad)
     @test !check_invariants(x; Σ=-Matrix(1.0I, 15, 15)).ok
+end
+
+
+@testset "Analytic reprojection Jacobian" begin
+    cam = forward_camera()
+    rng = Xoshiro(11)
+    for _ in 1:20
+        x = NavState(so3_exp(0.3randn(rng, SVector{3})), randn(rng, SVector{3}), zero(SVector{3}),
+                     zero(SVector{3}), zero(SVector{3}))
+        R_wc, c = JulianVIO.camera_pose(cam, x)
+        P = c + R_wc * SVector(randn(rng), randn(rng), 5 + rand(rng))
+        uv = SVector(300.0, 200.0)
+        r, Jx, Jl, depth = JulianVIO.reproj_linearize(cam, x, P, uv, 0.7)
+        function f(z)
+            o = zero(z[SVector(1, 2, 3)])
+            xz = NavState(x.R * so3_exp(z[SVector(1, 2, 3)]), x.p + z[SVector(4, 5, 6)], o, o, o)
+            return JulianVIO.reproj_residual(cam, xz, P + z[SVector(7, 8, 9)], uv, 0.7)
+        end
+        J = ForwardDiff.jacobian(f, zero(SVector{9}))
+        @test r ≈ f(zero(SVector{9}))
+        @test hcat(Jx, Jl) ≈ J rtol = 1e-9
+        @test depth > 0
+    end
+end
+
+@testset "Lens distortion" begin
+    cam = forward_camera(dist=(-0.28, 0.07, 2e-4, 1.8e-5))   # EuRoC-like radtan
+    @test has_distortion(cam)
+    @test !has_distortion(forward_camera())
+    xn = SVector(0.31, -0.22)
+    @test JulianVIO.distort_jacobian(cam, xn) ≈ ForwardDiff.jacobian(z -> JulianVIO.distort(cam, z), xn)
+    for uv in (SVector(10.0, 15.0), SVector(320.0, 240.0), SVector(600.0, 400.0))
+        und = undistort_point(cam, uv)
+        xn = JulianVIO.unproject(cam, und)
+        @test JulianVIO.distorted_pixel(cam, SVector(xn[1], xn[2])) ≈ uv atol = 1e-6
+    end
+    # Front-end on a distorted image emits undistorted (pinhole) pixels.
+    lms = cylinder_landmarks(1500; rng=Xoshiro(12))
+    x = true_state(figure_eight(), 1.0)
+    ff = process_frame!(FrontEnd(cam), 1.0, render_image(cam, x, lms))
+    pin = [project(cam, Pc) for Pc in (world_to_camera(cam, x.R, x.p, P) for P in lms) if Pc[3] > 0.3]
+    near = [minimum(norm(o.uv - q) for q in pin) for o in ff.obs]
+    @test length(ff.obs) >= 50
+    @test count(<(1.5), near) >= 0.9 * length(near)
+end
+
+@testset "Gyro-aided tracking" begin
+    cam = forward_camera()
+    lms = cylinder_landmarks(2500; rng=Xoshiro(13))
+    x0 = true_state(figure_eight(), 1.0)
+    ΔR = so3_exp(SVector(0.0, 0.0, deg2rad(12)))            # 12° yaw between frames (~85 px)
+    x1 = NavState(x0.R * ΔR, x0.p, x0.v, x0.bg, x0.ba)
+    img0, img1 = render_image(cam, x0, lms), render_image(cam, x1, lms)
+    function tracked(hint)
+        fe = FrontEnd(cam; params=FrontEndParams(redetect_fraction=1.0))
+        f0 = process_frame!(fe, 0.0, img0)
+        f1 = process_frame!(fe, 0.05, img1; rotation_hint=hint)
+        return length(intersect(Set(o.id for o in f0.obs), Set(o.id for o in f1.obs)))
+    end
+    with, without = tracked(ΔR), tracked(nothing)
+    @test with >= 100
+    @test with > 2without
+    @test all(tracked(ΔR) == with for _ in 1:3)   # deterministic across threads
+    # gyro_rotation integrates the rate back to the rotation.
+    imu = [ImuSample(0.001k, SVector(0.0, 0.0, deg2rad(12) / 0.05), SVector(0, 0, 9.81)) for k in 0:60]
+    @test gyro_rotation(imu, 0.0, 0.05) ≈ ΔR atol = 1e-9
+end
+
+@testset "Trajectory metrics" begin
+    d = make_dataset(duration=4.0, seed=14)
+    gt = [(t, d(t)) for t in 0:0.05:4]
+    Rz = JulianVIO.rotz(0.7)
+    shifted = [(t, NavState(Rz * x.R, Rz * x.p + SVector(1.0, -2.0, 0.5), x.v, x.bg, x.ba)) for (t, x) in gt]
+    @test absolute_trajectory_error(shifted, gt).rmse < 1e-9          # yaw + translation removed
+    @test absolute_trajectory_error(shifted, d; align=:none).rmse > 1
+    et, er = relative_pose_error(shifted, d; delta=1.0)
+    @test et.max < 1e-9
+    @test er.max < 1e-6
+    noisy = [(t, NavState(x.R, x.p + SVector(0.1, 0, 0), x.v, x.bg, x.ba)) for (t, x) in gt]
+    @test absolute_trajectory_error(noisy, gt; align=:none).rmse ≈ 0.1
+    @test ground_truth_at(gt, 1.025).p ≈ d(1.025).p atol = 1e-3
+end
+
+@testset "Dataset IO" begin
+    dir = mktempdir()
+    for _ in 1:10
+        R = so3_exp(randn(SVector{3}))
+        @test quat_to_rot(rot_to_quat(R)...) ≈ R atol = 1e-12
+    end
+    traj = [(t, true_state(figure_eight(), t)) for t in 0:0.5:3]
+    back = read_tum(write_tum(joinpath(dir, "traj.txt"), traj))
+    @test all(a[1] ≈ b[1] && a[2].p ≈ b[2].p && a[2].R ≈ b[2].R for (a, b) in zip(traj, back))
+
+    open(joinpath(dir, "imu.csv"), "w") do io
+        println(io, "#timestamp [ns],w_RS_S_x [rad s^-1],w_RS_S_y,w_RS_S_z,a_RS_S_x [m s^-2],a_RS_S_y,a_RS_S_z")
+        println(io, "1403636579758555392,-0.099,0.142,0.022,8.11,0.08,-2.68")
+        println(io, "1403636579763555584,-0.098,0.146,0.020,8.13,0.07,-2.64")
+    end
+    imu = read_euroc_imu(joinpath(dir, "imu.csv"))
+    @test length(imu) == 2
+    @test imu[2].t - imu[1].t ≈ 0.005 atol = 1e-6
+    @test imu[1].accel ≈ SVector(8.11, 0.08, -2.68)
+
+    open(joinpath(dir, "gt.csv"), "w") do io
+        println(io, "#timestamp, p_RS_R_x [m], p_RS_R_y [m], p_RS_R_z [m], q_RS_w [], q_RS_x [], q_RS_y [], q_RS_z [], v_RS_R_x [m s^-1], v_RS_R_y [m s^-1], v_RS_R_z [m s^-1], b_w_RS_S_x [rad s^-1], b_w_RS_S_y [rad s^-1], b_w_RS_S_z [rad s^-1], b_a_RS_S_x [m s^-2], b_a_RS_S_y [m s^-2], b_a_RS_S_z [m s^-2]")
+        println(io, "1403636580838555648,4.688,-1.786,0.783,0.534,-0.153,-0.827,-0.082,-0.027,0.033,-0.800,-0.003,0.021,0.078,-0.025,0.136,0.075")
+    end
+    g = read_euroc_groundtruth(joinpath(dir, "gt.csv"))
+    @test g[1][2].p ≈ SVector(4.688, -1.786, 0.783)
+    @test g[1][2].ba ≈ SVector(-0.025, 0.136, 0.075)
+    @test check_invariants(g[1][2]).ok
+
+    open(joinpath(dir, "sensor.yaml"), "w") do io
+        print(io, """
+        sensor_type: camera
+        T_BS:
+          cols: 4
+          rows: 4
+          data: [0.0148655429818, -0.999880929698, 0.00414029679422, -0.0216401454975,
+                 0.999557249008, 0.0149672133247, 0.025715529948, -0.064676986768,
+                -0.0257744366974, 0.00375618835797, 0.999660727178, 0.00981073058949,
+                 0.0, 0.0, 0.0, 1.0]
+        rate_hz: 20
+        resolution: [752, 480]
+        camera_model: pinhole
+        intrinsics: [458.654, 457.296, 367.215, 248.375] #fu, fv, cu, cv
+        distortion_model: radial-tangential
+        distortion_coefficients: [-0.28340811, 0.07395907, 0.00019359, 1.76187114e-05]
+        """)
+    end
+    cam = read_euroc_camera_model(joinpath(dir, "sensor.yaml"))
+    @test cam.K[1, 1] ≈ 458.654 && cam.K[2, 3] ≈ 248.375
+    @test cam.D ≈ SVector(-0.28340811, 0.07395907, 0.00019359, 1.76187114e-05)
+    @test cam.T_bc[1, 4] ≈ -0.0216401454975 && cam.T_bc[2, 1] ≈ 0.999557249008
+    @test norm(JulianVIO.rotation(cam.T_bc)' * JulianVIO.rotation(cam.T_bc) - I) < 1e-6
+
+    mkpath(joinpath(dir, "cam0", "data"))
+    open(joinpath(dir, "cam0", "data.csv"), "w") do io
+        println(io, "#timestamp [ns],filename")
+        println(io, "1403636579763555584,1403636579763555584.png")
+    end
+    ts, files = read_euroc_camera(joinpath(dir, "cam0"))
+    @test ts[1] ≈ 1403636579.763555584 && endswith(files[1], joinpath("cam0", "data", "1403636579763555584.png"))
+end
+
+@testset "Bounded trajectory" begin
+    d = make_dataset(duration=2.0, seed=15)
+    est = run_estimator!(VIOEstimator(d.rig; initial_state=d(0.0), trajectory_capacity=10), d.imu, d.frames)
+    @test length(trajectory(est)) == 10
+    @test trajectory(est)[end][1] == d.frames[end].t
+end
+
+@testset "Threaded pipeline with images" begin
+    cam = forward_camera()
+    d = make_dataset(; rig=cam, duration=2.0, seed=16)
+    pipe = VIOPipeline(cam; initial_state=d(0.0))
+    start!(pipe)
+    k = 1
+    for f in d.frames
+        while k <= length(d.imu) && d.imu[k].t <= f.t
+            push_imu!(pipe, d.imu[k])
+            k += 1
+        end
+        push_frame!(pipe, f.t, render_image(cam, d(f.t), d.landmarks))
+    end
+    foreach(s -> push_imu!(pipe, s), d.imu[k:end])
+    stop!(pipe)
+    @test length(trajectory(pipe)) == length(d.frames)
+    @test norm(current_state(pipe).p - d(d.frames[end].t).p) < 0.3
+end
+
+@testset "Aqua" begin
+    Aqua.test_all(JulianVIO; ambiguities=false)
+    Aqua.test_ambiguities(JulianVIO)
 end
 
 end
