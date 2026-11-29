@@ -131,10 +131,12 @@ end
     @test norm(Δv - pim2.Δv) < 1e-4
     @test norm(Δp - pim2.Δp) < 1e-4
 
-    # The inner loop is allocation-free.
+    # The inner loop is allocation-free. Measured inside a function: at testset
+    # scope Julia ≤ 1.11 boxes the variables and reports spurious allocations.
     ω, a = SVector(0.1, 0.2, 0.3), SVector(0.0, 0.0, 9.81)
-    integrate(pim, ω, a, 0.005, noise)
-    @test (@allocated integrate(pim, ω, a, 0.005, noise)) == 0
+    allocs(p, ω, a, n) = @allocated integrate(p, ω, a, 0.005, n)
+    allocs(pim, ω, a, noise)
+    @test allocs(pim, ω, a, noise) == 0
 end
 
 @testset "Front-end primitives" begin
