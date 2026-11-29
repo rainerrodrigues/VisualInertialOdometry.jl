@@ -1,5 +1,7 @@
 # JulianVIO.jl
 
+[![CI](https://github.com/rainerrodrigues/JulianVIO.jl/actions/workflows/ci.yml/badge.svg)](https://github.com/rainerrodrigues/JulianVIO.jl/actions/workflows/ci.yml)
+
 Native Julia visual-inertial odometry (VIO): a tightly-coupled **fixed-lag smoother** (sliding-window
 factor graph) on `SO(3) × ℝ¹²`. It pairs on-manifold IMU preintegration with a visual front-end
 that dispatches on the camera rig type.
@@ -41,6 +43,10 @@ A synthetic flight with ground truth, which needs no hardware:
 ```bash
 julia --project=. -t 4 examples/simulated_flight.jl
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE).
 
 ## Components
 

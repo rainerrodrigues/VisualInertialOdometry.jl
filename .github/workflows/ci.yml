@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # Cancel superseded runs on the same branch / PR
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: Julia ${{ matrix.julia-version }} - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    env:
+      # The front-end, ring-buffer and pipeline tests exercise real threads
+      JULIA_NUM_THREADS: 2
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.10 is the oldest Julia JulianVIO supports (Project.toml [compat])
+        julia-version: ['1.10', '1.11', '1']
+        os: [ubuntu-latest]
+        include:
+          - julia-version: '1'
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.julia-version }}
+      - uses: julia-actions/cache@v2
+      - uses: julia-actions/julia-buildpkg@v1
+      - uses: julia-actions/julia-runtest@v1
+
+  example:
+    # The synthetic-flight example end to end; accuracy shown in the job summary
+    runs-on: ubuntu-latest
+    env:
+      JULIA_NUM_THREADS: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v2
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Run simulated flight
+        run: |
+          julia --project examples/simulated_flight.jl | tee out.txt
+          { echo '### Simulated flight'; echo '```'; cat out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
