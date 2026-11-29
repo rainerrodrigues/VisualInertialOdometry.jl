@@ -1,5 +1,5 @@
 """
-    JulianVIO
+    VisualInertialOdometry
 
 Native Julia visual-inertial odometry: a tightly-coupled fixed-lag smoother
 (sliding-window factor graph) on `SO(3) × ℝ¹²`, with on-manifold IMU
@@ -11,7 +11,7 @@ Pipeline: [`ImuDenoiser`](@ref) → [`PreintegratedIMU`](@ref) →
 wrapped by [`VIOEstimator`](@ref) (synchronous) and [`VIOPipeline`](@ref)
 (threaded, real-time).
 """
-module JulianVIO
+module VisualInertialOdometry
 
 using StaticArrays, LinearAlgebra, Random
 import ForwardDiff
@@ -89,4 +89,4 @@ function visualize end
 include("sim.jl")
 include("precompile.jl")
 
-end # module JulianVIO
+end # module VisualInertialOdometry

@@ -1,7 +1,7 @@
 # Offline cleaning of recorded IMU logs with KaosCleaner.
-module JulianVIOKaosCleanerExt
+module VisualInertialOdometryKaosCleanerExt
 
-using JulianVIO: JulianVIO, ImuSample
+using VisualInertialOdometry: VisualInertialOdometry, ImuSample
 using StaticArrays: SVector
 import KaosCleaner
 
@@ -22,7 +22,7 @@ time-aware `impute`, and the log is optionally put on a fixed grid with
 of the numeric time column; sample times are returned in seconds on the same
 origin. Extra keywords go to `KaosCleaner.CleanOptions`.
 """
-function JulianVIO.clean_imu_log(path::AbstractString; time::AbstractString="t",
+function VisualInertialOdometry.clean_imu_log(path::AbstractString; time::AbstractString="t",
                                  gyro=("gx", "gy", "gz"), accel=("ax", "ay", "az"),
                                  time_unit::AbstractString="s",
                                  outliers::Union{Nothing,String}="hampel", outlier_window::Int=7,

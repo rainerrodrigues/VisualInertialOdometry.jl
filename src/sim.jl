@@ -1,5 +1,5 @@
 """
-    JulianVIO.Simulation
+    VisualInertialOdometry.Simulation
 
 Synthetic UAV datasets with exact ground truth: an analytic trajectory, IMU
 measurements derived from it (with noise and bias), a landmark field, and
@@ -8,8 +8,8 @@ handy for tuning.
 """
 module Simulation
 
-using ..JulianVIO
-using ..JulianVIO: GRAVITY, vee, rotx, roty, rotz, make_pose, world_to_camera, project, cameras,
+using ..VisualInertialOdometry
+using ..VisualInertialOdometry: GRAVITY, vee, rotx, roty, rotz, make_pose, world_to_camera, project, cameras,
                    distorted_pixel
 using StaticArrays, LinearAlgebra, Random, ForwardDiff
 

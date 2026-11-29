@@ -1,4 +1,4 @@
-using JulianVIO, JulianVIO.Simulation
+using VisualInertialOdometry, VisualInertialOdometry.Simulation
 using StaticArrays, LinearAlgebra, Random, Test
 import Aqua
 import ForwardDiff
@@ -18,7 +18,7 @@ end
 
 roterr(A, B) = rad2deg(norm(so3_log(A' * B)))
 
-@testset "JulianVIO" begin
+@testset "VisualInertialOdometry" begin
 
 @testset "SO(3)" begin
     rng = Xoshiro(1)
@@ -51,10 +51,10 @@ end
 
 @testset "SPSC ring buffer" begin
     r = SPSCRing{Int}(5)
-    @test JulianVIO.capacity(r) == 8
+    @test VisualInertialOdometry.capacity(r) == 8
     @test all(trypush!(r, i) for i in 1:8)
     @test !trypush!(r, 9)
-    @test JulianVIO.dropped(r) == 1
+    @test VisualInertialOdometry.dropped(r) == 1
     @test [trypop!(r) for _ in 1:8] == 1:8
     @test trypop!(r) === nothing
     # Concurrent producer / consumer keep order and lose nothing.
@@ -127,7 +127,7 @@ end
         a, b = imu[k], imu[k+1]
         pim2 = integrate(pim2, (a.gyro + b.gyro) / 2, (a.accel + b.accel) / 2, b.t - a.t, noise)
     end
-    ΔR, Δv, Δp = JulianVIO.bias_corrected(pim, xi.bg + δbg, xi.ba + δba)
+    ΔR, Δv, Δp = VisualInertialOdometry.bias_corrected(pim, xi.bg + δbg, xi.ba + δba)
     @test roterr(ΔR, pim2.ΔR) < 1e-3
     @test norm(Δv - pim2.Δv) < 1e-4
     @test norm(Δp - pim2.Δp) < 1e-4
@@ -154,11 +154,11 @@ end
     # KLT recovers a known sub-pixel translation.
     shift = SVector(3.4, -2.7)
     h, w = size(img1)
-    img2 = [JulianVIO.bilinear(img1, Float32(u - shift[1]), Float32(v - shift[2])) for v in 0:h-1, u in 0:w-1]
+    img2 = [VisualInertialOdometry.bilinear(img1, Float32(u - shift[1]), Float32(v - shift[2])) for v in 0:h-1, u in 0:w-1]
     pyr2 = ImagePyramid(img2, 3)
     errs = Float64[]
     for c in corners
-        JulianVIO.in_image(size(pyr1), c, 30) || continue
+        VisualInertialOdometry.in_image(size(pyr1), c, 30) || continue
         q, ok = klt_track(pyr1, pyr2, c)
         ok && push!(errs, norm(q - (c + shift)))
     end
@@ -328,14 +328,14 @@ end
     for _ in 1:20
         x = NavState(so3_exp(0.3randn(rng, SVector{3})), randn(rng, SVector{3}), zero(SVector{3}),
                      zero(SVector{3}), zero(SVector{3}))
-        R_wc, c = JulianVIO.camera_pose(cam, x)
+        R_wc, c = VisualInertialOdometry.camera_pose(cam, x)
         P = c + R_wc * SVector(randn(rng), randn(rng), 5 + rand(rng))
         uv = SVector(300.0, 200.0)
-        r, Jx, Jl, depth = JulianVIO.reproj_linearize(cam, x, P, uv, 0.7)
+        r, Jx, Jl, depth = VisualInertialOdometry.reproj_linearize(cam, x, P, uv, 0.7)
         function f(z)
             o = zero(z[SVector(1, 2, 3)])
             xz = NavState(x.R * so3_exp(z[SVector(1, 2, 3)]), x.p + z[SVector(4, 5, 6)], o, o, o)
-            return JulianVIO.reproj_residual(cam, xz, P + z[SVector(7, 8, 9)], uv, 0.7)
+            return VisualInertialOdometry.reproj_residual(cam, xz, P + z[SVector(7, 8, 9)], uv, 0.7)
         end
         J = ForwardDiff.jacobian(f, zero(SVector{9}))
         @test r ≈ f(zero(SVector{9}))
@@ -349,11 +349,11 @@ end
     @test has_distortion(cam)
     @test !has_distortion(forward_camera())
     xn = SVector(0.31, -0.22)
-    @test JulianVIO.distort_jacobian(cam, xn) ≈ ForwardDiff.jacobian(z -> JulianVIO.distort(cam, z), xn)
+    @test VisualInertialOdometry.distort_jacobian(cam, xn) ≈ ForwardDiff.jacobian(z -> VisualInertialOdometry.distort(cam, z), xn)
     for uv in (SVector(10.0, 15.0), SVector(320.0, 240.0), SVector(600.0, 400.0))
         und = undistort_point(cam, uv)
-        xn = JulianVIO.unproject(cam, und)
-        @test JulianVIO.distorted_pixel(cam, SVector(xn[1], xn[2])) ≈ uv atol = 1e-6
+        xn = VisualInertialOdometry.unproject(cam, und)
+        @test VisualInertialOdometry.distorted_pixel(cam, SVector(xn[1], xn[2])) ≈ uv atol = 1e-6
     end
     # Front-end on a distorted image emits undistorted (pinhole) pixels.
     lms = cylinder_landmarks(1500; rng=Xoshiro(12))
@@ -390,7 +390,7 @@ end
 @testset "Trajectory metrics" begin
     d = make_dataset(duration=4.0, seed=14)
     gt = [(t, d(t)) for t in 0:0.05:4]
-    Rz = JulianVIO.rotz(0.7)
+    Rz = VisualInertialOdometry.rotz(0.7)
     shifted = [(t, NavState(Rz * x.R, Rz * x.p + SVector(1.0, -2.0, 0.5), x.v, x.bg, x.ba)) for (t, x) in gt]
     @test absolute_trajectory_error(shifted, gt).rmse < 1e-9          # yaw + translation removed
     @test absolute_trajectory_error(shifted, d; align=:none).rmse > 1
@@ -453,7 +453,7 @@ end
     @test cam.K[1, 1] ≈ 458.654 && cam.K[2, 3] ≈ 248.375
     @test cam.D ≈ SVector(-0.28340811, 0.07395907, 0.00019359, 1.76187114e-05)
     @test cam.T_bc[1, 4] ≈ -0.0216401454975 && cam.T_bc[2, 1] ≈ 0.999557249008
-    @test norm(JulianVIO.rotation(cam.T_bc)' * JulianVIO.rotation(cam.T_bc) - I) < 1e-6
+    @test norm(VisualInertialOdometry.rotation(cam.T_bc)' * VisualInertialOdometry.rotation(cam.T_bc) - I) < 1e-6
 
     mkpath(joinpath(dir, "cam0", "data"))
     open(joinpath(dir, "cam0", "data.csv"), "w") do io
@@ -491,8 +491,8 @@ end
 end
 
 @testset "Aqua" begin
-    Aqua.test_all(JulianVIO; ambiguities=false)
-    Aqua.test_ambiguities(JulianVIO)
+    Aqua.test_all(VisualInertialOdometry; ambiguities=false)
+    Aqua.test_ambiguities(VisualInertialOdometry)
 end
 
 end

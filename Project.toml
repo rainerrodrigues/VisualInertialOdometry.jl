@@ -1,4 +1,4 @@
-name = "JulianVIO"
+name = "VisualInertialOdometry"
 uuid = "7d3c6a52-1f0e-4b8a-9c2d-5e8f1a7b3c40"
 version = "0.1.0"
 authors = ["Rainer Rodrigues"]
@@ -15,8 +15,8 @@ KaosCleaner = "33cd8d56-0019-45b6-a585-d49e6d89a734"
 SpatialRender = "5111cc20-c906-4bb2-bdae-df40a8aed9d2"
 
 [extensions]
-JulianVIOKaosCleanerExt = "KaosCleaner"
-JulianVIOSpatialRenderExt = "SpatialRender"
+VisualInertialOdometryKaosCleanerExt = "KaosCleaner"
+VisualInertialOdometrySpatialRenderExt = "SpatialRender"
 
 [compat]
 Aqua = "0.8"

@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 1.10 is the oldest Julia JulianVIO supports (Project.toml [compat])
+        # 1.10 is the oldest Julia VisualInertialOdometry supports (Project.toml [compat])
         julia-version: ['1.10', '1.11', '1']
         os: [ubuntu-latest]
         include:

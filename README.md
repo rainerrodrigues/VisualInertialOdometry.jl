@@ -1,6 +1,6 @@
-# JulianVIO.jl
+# VisualInertialOdometry.jl
 
-[![CI](https://github.com/rainerrodrigues/JulianVIO.jl/actions/workflows/ci.yml/badge.svg)](https://github.com/rainerrodrigues/JulianVIO.jl/actions/workflows/ci.yml)
+[![CI](https://github.com/rainerrodrigues/VisualInertialOdometry.jl/actions/workflows/ci.yml/badge.svg)](https://github.com/rainerrodrigues/VisualInertialOdometry.jl/actions/workflows/ci.yml)
 
 Native Julia visual-inertial odometry (VIO): a tightly-coupled **fixed-lag smoother** (sliding-window
 factor graph) on `SO(3) × ℝ¹²`. It pairs on-manifold IMU preintegration with a visual front-end
@@ -15,7 +15,7 @@ Images ─► FrontEnd{Rig} ─► process_frame! ─► FeatureFrame ┘   (LM 
 ## Quick start
 
 ```julia
-using JulianVIO
+using VisualInertialOdometry
 
 cam = MonoCam(458.0, 457.0, 367.0, 248.0; T_bc = T_cam_to_imu,  # 4×4 camera→IMU transform
               dist = (k1, k2, p1, p2))                          # radial-tangential, optional
@@ -79,7 +79,7 @@ MIT, see [LICENSE](LICENSE).
 | `src/pipeline.jl` | `VIOEstimator` (synchronous, optional bounded trajectory) and `VIOPipeline` (threaded, gyro rotation hints) |
 | `src/evaluate.jl` | Trajectory alignment (yaw+translation or SE(3)), ATE and RPE |
 | `src/io.jl` | EuRoC/ASL readers (IMU, ground truth, camera list, `sensor.yaml`), TUM trajectory read/write |
-| `src/sim.jl` | `JulianVIO.Simulation`: analytic trajectories, IMU, landmark field, features, rendered images |
+| `src/sim.jl` | `VisualInertialOdometry.Simulation`: analytic trajectories, IMU, landmark field, features, rendered images |
 
 ### Camera rigs (multiple dispatch)
 

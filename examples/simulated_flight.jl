@@ -1,11 +1,11 @@
-# Run JulianVIO on a synthetic UAV flight and compare it with IMU dead reckoning.
+# Run VisualInertialOdometry on a synthetic UAV flight and compare it with IMU dead reckoning.
 #
 #   julia --project=. -t 4 examples/simulated_flight.jl
 #
 # Add `using SpatialRender` (in an environment that has it) and call
 # `visualize(est; ground_truth=gt)` at the end to inspect the result in 3D.
 
-using JulianVIO, JulianVIO.Simulation
+using VisualInertialOdometry, VisualInertialOdometry.Simulation
 using LinearAlgebra, Printf
 
 d = make_dataset(duration=20.0, imu_rate=200, cam_rate=20, seed=1)

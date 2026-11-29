@@ -1,7 +1,7 @@
 # 3D telemetry: trajectories, camera frustums and landmarks in SpatialRender.
-module JulianVIOSpatialRenderExt
+module VisualInertialOdometrySpatialRenderExt
 
-using JulianVIO: JulianVIO, VIOEstimator, VIOPipeline, NavState, cameras, camera_pose, unproject,
+using VisualInertialOdometry: VisualInertialOdometry, VIOEstimator, VIOPipeline, NavState, cameras, camera_pose, unproject,
                  trajectory, keyframe_states, landmark_positions
 using StaticArrays: SVector
 import SpatialRender
@@ -31,7 +31,7 @@ Scene with the estimated trajectory (green), optional ground-truth positions
 (white; a vector of points), keyframe frustums (orange) and the window's
 triangulated landmarks (point cloud coloured by height).
 """
-function JulianVIO.render_scene(est::VIOEstimator; ground_truth=nothing, frustum_size::Real=0.25)
+function VisualInertialOdometry.render_scene(est::VIOEstimator; ground_truth=nothing, frustum_size::Real=0.25)
     scene = SR.Scene()
     traj = [_v3f(x.p) for (_, x) in trajectory(est)]
     lines = SR.Polyline[]
@@ -47,8 +47,8 @@ function JulianVIO.render_scene(est::VIOEstimator; ground_truth=nothing, frustum
     isempty(lms) || SR.add!(scene, SR.PointCloud(_v3f.(lms); name="landmarks", point_size=4.0))
     return scene
 end
-JulianVIO.render_scene(p::VIOPipeline; kwargs...) =
-    lock(() -> JulianVIO.render_scene(p.estimator; kwargs...), p.lock)
+VisualInertialOdometry.render_scene(p::VIOPipeline; kwargs...) =
+    lock(() -> VisualInertialOdometry.render_scene(p.estimator; kwargs...), p.lock)
 
 """
     visualize(est; ground_truth=nothing, kwargs...) -> SpatialRender.Viewer
@@ -56,10 +56,10 @@ JulianVIO.render_scene(p::VIOPipeline; kwargs...) =
 Open a SpatialRender window on [`render_scene`](@ref); extra keywords go to
 `SpatialRender.open_viewer` (e.g. `block=false` to keep running).
 """
-function JulianVIO.visualize(est::Union{VIOEstimator,VIOPipeline}; ground_truth=nothing,
+function VisualInertialOdometry.visualize(est::Union{VIOEstimator,VIOPipeline}; ground_truth=nothing,
                              frustum_size::Real=0.25, kwargs...)
-    scene = JulianVIO.render_scene(est; ground_truth, frustum_size)
-    return SR.open_viewer(scene; title="JulianVIO", kwargs...)
+    scene = VisualInertialOdometry.render_scene(est; ground_truth, frustum_size)
+    return SR.open_viewer(scene; title="VisualInertialOdometry", kwargs...)
 end
 
 end
